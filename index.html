@@ -1,0 +1,655 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Snowball Rampage</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Rubik:wght@900&display=swap" rel="stylesheet">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#1d2742;font-family:system-ui,sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+  #score{position:fixed;top:14px;width:100%;text-align:center;font-size:52px;font-weight:900;color:#fff;text-shadow:0 3px 0 #33475b;pointer-events:none;transition:opacity .4s}
+  #score.gone{opacity:0}
+  #msg{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;color:#fff;text-shadow:0 2px 0 #33475b;font-size:20px;text-align:center;pointer-events:none}
+  #msg h1{font-size:46px;margin:0 0 10px}
+  .over,.again{font-family:'Rubik',system-ui,sans-serif;font-weight:900;text-transform:uppercase;letter-spacing:-.04em;animation:pop .35s cubic-bezier(.2,1.6,.4,1) both}
+  .over .big{font-size:min(30vw,150px);line-height:.9;color:#fff;text-shadow:0 6px 0 #33475b;letter-spacing:-.07em}
+  .over .best{display:inline-flex;align-items:stretch;overflow:hidden;color:#fff;background:#3b8cff;border-radius:10px;margin-top:14px;text-shadow:none;box-shadow:0 3px 0 #33475b}
+  .best .side{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:3px 6px}
+  .best .stars{display:flex;align-items:flex-end;margin-bottom:2px}
+  .best .stars svg{width:12px;height:12px;fill:#ffd84a;stroke:#ffd84a;stroke-width:3;stroke-linejoin:round;overflow:visible;filter:drop-shadow(0 1.5px 0 #2a63b8)}
+  .best .stars svg:nth-child(1){transform:rotate(-18deg);margin-right:-1px}
+  .best .stars svg:nth-child(2){width:19px;height:19px}
+  .best .stars svg:nth-child(3){transform:rotate(18deg);margin-left:-1px}
+  .best .bl{font-size:11px;letter-spacing:normal;white-space:nowrap;line-height:1;color:#bcd8ff}
+  .best .bv{display:flex;align-items:center;font-size:36px;line-height:.95;white-space:nowrap;background:#2266d6;padding:3px 8px}
+  .again{letter-spacing:normal;position:fixed;left:0;right:0;bottom:calc(40px + env(safe-area-inset-bottom));font-size:20px;color:#fff;text-shadow:0 2px 0 #33475b;animation:pulse 1s ease-in-out infinite alternate}
+  .over .u{font-size:.5em}
+  @keyframes pulse{from{opacity:.5}to{opacity:1}}
+  @keyframes pop{from{transform:scale(.6);opacity:0}}
+</style>
+</head>
+<body>
+<div id="score">0 m</div>
+<div id="msg"></div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+const Bevel = (w, h, d, r = .05) => new RoundedBoxGeometry(w, h, d, 2, r);
+
+const PROP_SCALE = .7; // track pickups smaller than the walls so they read as loot, not obstacles
+const R = 0.6, BOUND = 7, WALL_GAP = 9, GRAV = 24, JUMP = 8.5, GAP_W = 5.4, TOWER = 0.55;
+const UP = new THREE.Vector3(0, 1, 0), AX = new THREE.Vector3(1, 0, 0), AZ = new THREE.Vector3(0, 0, 1);
+
+// ---------- renderer / camera ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1d2742);
+const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 100);
+const TILT = 0.95; // camera elevation in radians (~54°): PI/2 = straight top-down
+const YAW = -0.3; // swing the camera a bit to the left so the walls' faces show; 0 = square-on
+const screenRight = new THREE.Vector3(), camUp = new THREE.Vector3(), camBase = new THREE.Vector3();
+function setCam(tilt, yaw) {
+  cam.position.set(50 * Math.cos(tilt) * Math.cos(yaw), 50 * Math.sin(tilt), -50 * Math.cos(tilt) * Math.sin(yaw));
+  // roll the camera so world -z (travel) is exactly screen-right: scrolling stays purely horizontal
+  const viewDir = cam.position.clone().negate().normalize();
+  screenRight.set(0, 0, -1).projectOnPlane(viewDir).normalize();
+  cam.up.copy(screenRight).cross(viewDir);
+  cam.lookAt(0, 0, 0);
+  camBase.copy(cam.position); camUp.copy(cam.up);
+}
+setCam(TILT, YAW);
+let shake = 0;
+
+let halfW, halfH, BALLZ, SPAWN_Z, KILL_Z;
+function resize() {
+  const a = innerWidth / innerHeight;
+  const zoom = a < 1 ? .55 : 1; // portrait (phones): frame closer, the track was tiny with all that empty sky/ground
+  const sh = Math.max(9, 13 / a) * zoom, sw = sh * a; // screen half-extents
+  Object.assign(cam, { left: -sw, right: sw, top: sh, bottom: -sh });
+  halfH = sw; halfW = sh / Math.sin(TILT) + 3; // world z (travel) spans screen width, world x (pull) spans screen height
+  cam.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer?.setSize(innerWidth, innerHeight);
+  BALLZ = halfH * 0.45; SPAWN_Z = -halfH - 10; KILL_Z = halfH + 10; // extra margin: the yaw shears far-off rows sideways
+}
+resize(); addEventListener('resize', resize);
+
+// early evening: cool blue sky fill + a low, dim, warm sunset
+scene.add(new THREE.HemisphereLight(0x6f86c4, 0x1c2238, 1.3));
+const sun = new THREE.DirectionalLight(0xff9a6a, 1.1);
+sun.position.set(-14, 9, 10);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -40, right: 40, top: 40, bottom: -40, near: 1, far: 60 });
+scene.add(sun);
+
+// ---------- ground (scrolls via texture offset) ----------
+// tileable canvas: draw each blob at the 9 wrapped offsets so edges match
+function tileCanvas(size, bg, draw) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const x = c.getContext('2d'); x.fillStyle = bg; x.fillRect(0, 0, size, size);
+  const wrap = f => { for (const ox of [-size, 0, size]) for (const oy of [-size, 0, size]) f(ox, oy); };
+  draw(x, wrap);
+  return c;
+}
+function softBlob(x, px, py, r, rgb, a) {
+  const gr = x.createRadialGradient(px, py, 0, px, py, r);
+  gr.addColorStop(0, `rgba(${rgb},${a})`); gr.addColorStop(1, `rgba(${rgb},0)`);
+  x.fillStyle = gr; x.fillRect(px - r, py - r, r * 2, r * 2);
+}
+const groundTex = new THREE.CanvasTexture(tileCanvas(1024, '#e6edf6', (x, wrap) => {
+  for (let i = 0; i < 260; i++) { // soft drifts
+    const px = Math.random() * 1024, py = Math.random() * 1024, r = 40 + Math.random() * 120, dark = Math.random() < .5;
+    wrap((ox, oy) => softBlob(x, px + ox, py + oy, r, dark ? '170,186,214' : '255,255,255', .18));
+  }
+  for (let i = 0; i < 2500; i++) { // fine sparkle
+    const px = Math.random() * 1024, py = Math.random() * 1024, r = 1.5 + Math.random() * 3;
+    wrap((ox, oy) => softBlob(x, px + ox, py + oy, r, Math.random() < .5 ? '255,255,255' : '190,202,226', .5));
+  }
+}));
+groundTex.wrapS = groundTex.wrapT = THREE.RepeatWrapping;
+groundTex.colorSpace = THREE.SRGBColorSpace;
+groundTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+groundTex.repeat.set(4, 4);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(100, 100), new THREE.MeshStandardMaterial({ map: groundTex, roughness: 1 }));
+ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true; scene.add(ground);
+
+// ---------- shared materials / geometry ----------
+const M = c => new THREE.MeshStandardMaterial({ color: c, roughness: .9 });
+const mat = {
+  stoneDark: M(0x7c746c), roof: M(0xa8432f), snow: M(0xffffff), wood: M(0x7a5232),
+  leaf: M(0x2f6b3f), iron: M(0x2b2f36), track: M(0xaebdd6),
+  lantern: new THREE.MeshStandardMaterial({ color: 0xffd36b, emissive: 0xffb340, emissiveIntensity: 2.2 }),
+  window: new THREE.MeshStandardMaterial({ color: 0xffc46b, emissive: 0xffa640, emissiveIntensity: 1.8 }),
+  darkWindow: M(0x26304a),
+  glow: (() => { // fake warm light pool on the snow
+    const c = document.createElement('canvas'); c.width = c.height = 128;
+    const x = c.getContext('2d'), gr = x.createRadialGradient(64, 64, 0, 64, 64, 64);
+    for (let i = 0; i <= 16; i++) { const t = i / 16; gr.addColorStop(t, `rgba(255,170,80,${.32 * (1 - t) ** 3})`); } // cubic ease-out falloff
+    x.fillStyle = gr; x.fillRect(0, 0, 128, 128);
+    return new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+  })(),
+};
+function mesh(geo, m, x = 0, y = 0, z = 0) {
+  const o = new THREE.Mesh(geo, m); o.position.set(x, y, z); o.castShadow = o.receiveShadow = true; return o;
+}
+const coneMat = new THREE.MeshBasicMaterial({ map: (() => { // fades out toward the ground (additive: black = invisible)
+  const c = document.createElement('canvas'); c.width = 1; c.height = 64;
+  const x = c.getContext('2d'), gr = x.createLinearGradient(0, 0, 0, 64);
+  for (let i = 0; i <= 16; i++) { const t = i / 16, k = (1 - t) ** 2.5; gr.addColorStop(t, `rgb(${255 * k},${170 * k},${80 * k})`); }
+  x.fillStyle = gr; x.fillRect(0, 0, 1, 64);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+})(), transparent: true, opacity: .1, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+const coneGeo = new THREE.ConeGeometry(1.94, 1.72, 40, 1, true); // lantern down to the edge of the pool
+const glowGeo = new THREE.PlaneGeometry(4, 4).rotateX(-Math.PI / 2), winGeo = new THREE.BoxGeometry(.06, .32, .26);
+// procedural stone blocks: used as both colour and bump so mortar lines sink in
+const stoneTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const x = c.getContext('2d');
+  x.fillStyle = '#3b3733'; x.fillRect(0, 0, 256, 256); // mortar
+  for (let row = 0; row < 4; row++) {
+    const y = row * 64, off = row % 2 ? 40 : 0;
+    for (let bx = 0; bx < 256;) {
+      const w = Math.min(50 + Math.random() * 45, 256 - bx);
+      const l = 42 + Math.random() * 22, h = 25 + Math.random() * 15;
+      for (const sx of [bx + off, bx + off - 256]) { // draw twice so blocks wrap horizontally
+        x.fillStyle = `hsl(${h},${6 + Math.random() * 8}%,${l}%)`;
+        x.beginPath(); x.roundRect(sx + 3, y + 3, w - 6, 58, 8); x.fill();
+        for (let i = 0; i < 40; i++) {
+          x.fillStyle = Math.random() < .5 ? 'rgba(0,0,0,.12)' : 'rgba(255,255,255,.08)';
+          x.fillRect(sx + 4 + Math.random() * (w - 10), y + 5 + Math.random() * 52, 3, 3);
+        }
+      }
+      bx += w;
+    }
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+})();
+function stoneMat(rx, ry) {
+  const t = stoneTex.clone(); t.repeat.set(rx, ry); t.needsUpdate = true;
+  return new THREE.MeshStandardMaterial({ map: t, bumpMap: t, bumpScale: 4, roughness: .95 });
+}
+const towerMat = stoneMat(3, 1.6);
+const moundGeo = new THREE.SphereGeometry(1, 8, 6);
+const trackGeo = new THREE.CircleGeometry(R * .85, 12).rotateX(-Math.PI / 2);
+
+// ---------- builders ----------
+// snow blanket on a wall: ONE indexed sheet (no seams to weld) deformed into a pillowy, lumpy drape.
+// ponytail: a single sheet instead of a welded box: mergeVertices on ~15k verts caused the periodic frame hitch.
+const own = g => (g.userData.own = true, g); // geometry unique to one mesh: dispose it when that mesh leaves
+function snowCap(W, H = .2, D = .98) {
+  const g = new THREE.PlaneGeometry(W, D, Math.ceil(W * 24), 20).rotateX(-Math.PI / 2);
+  const p = g.attributes.position, seed = Math.random() * 1000;
+  // fbm value noise: 4 octaves, nothing periodic so it doesn't read as a repeating pattern
+  const hash = (i, j) => { const h = Math.sin(i * 127.1 + j * 311.7 + seed) * 43758.5453; return h - Math.floor(h); };
+  const vnoise = (x, z) => {
+    const i = Math.floor(x), j = Math.floor(z), fx = x - i, fz = z - j, u = fx * fx * (3 - 2 * fx), v = fz * fz * (3 - 2 * fz);
+    const a = hash(i, j), b = hash(i + 1, j), c = hash(i, j + 1), d = hash(i + 1, j + 1);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v - .5;
+  };
+  const noise = (x, z) => 1.1 * vnoise(x * 1.7, z * 1.7) + .55 * vnoise(x * 4.1 + 17, z * 4.1) + .3 * vnoise(x * 9.3 + 41, z * 9.3) + .15 * vnoise(x * 21 + 73, z * 21);
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), z = p.getZ(i);
+    const ez = Math.abs(z) / (D / 2), ex = Math.max(0, (Math.abs(x) - (W / 2 - .35)) / .35), edge = Math.min(1, Math.max(ez, ex));
+    let y = H * (1 - 2 * edge ** 4);                                   // pillow top that rolls down over the edges
+    y += .1 * noise(x, z) * (1 - .5 * edge);                           // lumpy surface
+    y -= edge ** 6 * .16 * Math.max(0, .5 + noise(x * 1.3 + 5, z));    // edges sag over the stone
+    const o = 1 + .05 * edge ** 4;                                     // slight overhang
+    p.setXYZ(i, x * (1 + (o - 1) * .4), y, z * o);
+  }
+  g.computeVertexNormals();
+  return own(g);
+}
+const wallMat = stoneMat(1, 1);
+function wallSegment(grp, x0, x1) {
+  const w = x1 - x0, cx = (x0 + x1) / 2;
+  const body = own(Bevel(w, 1.2, .8, .07)), uv = body.attributes.uv;
+  for (let i = 0; i < uv.count; i++) uv.setX(i, uv.getX(i) * w / 1.2); // tile stones in the UVs: one shared material, no texture upload per wall
+  grp.add(mesh(body, wallMat, cx, .6, 0));
+  grp.add(mesh(snowCap(w + .1), mat.snow, cx, 1.2, 0));
+}
+function tower(grp, x) {
+  grp.add(mesh(new THREE.CylinderGeometry(TOWER, TOWER, 2, 12), towerMat, x, 1, 0));
+  grp.add(mesh(new THREE.ConeGeometry(TOWER + .2, 1, 10), mat.roof, x, 2.5, 0));
+  grp.add(mesh(new THREE.ConeGeometry(.3, .35, 10), mat.snow, x, 2.85, 0));
+  grp.add(mesh(winGeo, mat.window, x + TOWER, 1.3, 0));
+}
+const PROPS = {
+  tree() {
+    const g = new THREE.Group();
+    g.add(mesh(new THREE.CylinderGeometry(.12, .15, .6, 6), mat.wood, 0, .3, 0));
+    g.add(mesh(new THREE.ConeGeometry(.65, 1, 8), mat.leaf, 0, .95, 0));
+    g.add(mesh(new THREE.ConeGeometry(.45, .75, 8), mat.leaf, 0, 1.4, 0));
+    g.add(mesh(new THREE.ConeGeometry(.22, .3, 8), mat.snow, 0, 1.75, 0));
+    return { mesh: g, r: .6, len: 1.9 };
+  },
+  lamp() {
+    const g = new THREE.Group();
+    g.add(mesh(new THREE.CylinderGeometry(.06, .08, 2, 6), mat.iron, 0, 1, 0));
+    g.add(mesh(Bevel(.6, .06, .06, .02), mat.iron, .25, 1.95, 0));
+    g.add(mesh(Bevel(.25, .3, .25, .04), mat.lantern, .5, 1.75, 0));
+    const glow = new THREE.Mesh(glowGeo, mat.glow); glow.position.set(.5, .03, 0); glow.userData.glow = true; g.add(glow);
+    const cone = new THREE.Mesh(coneGeo, coneMat); cone.position.set(.5, .03 + 1.72 / 2, 0); cone.userData.glow = true; g.add(cone);
+    return { mesh: g, r: .35, len: 2.0 };
+  },
+  barrel() {
+    const g = new THREE.Group();
+    g.add(mesh(new THREE.CylinderGeometry(.3, .3, .65, 10), mat.wood, 0, .33, 0));
+    g.add(mesh(new THREE.CylinderGeometry(.31, .31, .06, 10), mat.iron, 0, .5, 0));
+    return { mesh: g, r: .35, len: .7 };
+  },
+};
+// ---------- street-side environment ----------
+const WALK = 2.2, SEG = 3.5; // sidewalk width, deco segment length
+const cobbleTex = new THREE.CanvasTexture(tileCanvas(512, '#262b38', (x, wrap) => {
+  for (let row = 0; row < 8; row++) for (let col = 0; col < 8; col++) {
+    const px = col * 64 + (row % 2) * 32 + 32, py = row * 64 + 32, l = 30 + Math.random() * 14;
+    wrap((ox, oy) => {
+      x.fillStyle = `hsl(222,9%,${l}%)`;
+      x.beginPath(); x.ellipse(px + ox, py + oy, 27 + Math.random() * 3, 25 + Math.random() * 3, Math.random(), 0, 7); x.fill();
+    });
+  }
+  for (let i = 0; i < 90; i++) { // snow dusting between/over the cobbles
+    const px = Math.random() * 512, py = Math.random() * 512, r = 20 + Math.random() * 60;
+    wrap((ox, oy) => softBlob(x, px + ox, py + oy, r, '235,242,252', .35));
+  }
+}));
+cobbleTex.wrapS = cobbleTex.wrapT = THREE.RepeatWrapping;
+cobbleTex.colorSpace = THREE.SRGBColorSpace;
+cobbleTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+cobbleTex.repeat.set(WALK / 1.75, 2); // 1.75-unit tiles, 2 per segment so segments line up
+const walkMat = new THREE.MeshStandardMaterial({ map: cobbleTex, bumpMap: cobbleTex, bumpScale: 3, roughness: .9 });
+const WALK_H = .12; // raised sidewalk slab; bevelled ends read as paving joints
+const walkGeo = Bevel(WALK, WALK_H, SEG, .04);
+const curbGeo = Bevel(.3, .28, SEG, .06), curbMat = stoneMat(SEG / 1.2, .25);
+const roofGeo = new THREE.CylinderGeometry(1, 1, 1, 3).rotateX(-Math.PI / 2).translate(0, .5, 0).toNonIndexed(); // gable prism
+roofGeo.computeVertexNormals();
+const chimGeo = Bevel(.3, .8, .3, .04), doorGeo = Bevel(.07, .8, .45, .02), porchGeo = new THREE.BoxGeometry(.1, .12, .1);
+const wallMats = [0xe8d9b8, 0xd9c7a3, 0xcdb9a5, 0xe6cdbd, 0xb89b80].map(M);
+const roofMats = [mat.roof, M(0x4b5a70), M(0x6b4a36), mat.snow, mat.snow];
+const brick = M(0x7a3e2e), bushMat = M(0x274f36), bushGeo = new THREE.SphereGeometry(.45, 8, 6), bushCapGeo = new THREE.SphereGeometry(.32, 8, 6);
+const pick = a => a[Math.random() * a.length | 0];
+
+function house(side) { // side: which side of the street it fronts (door faces the street); 0 = back lot
+  const g = new THREE.Group(), dx = 2 + Math.random() * .8, lz = 2.4 + Math.random() * .8;
+  const tall = Math.random() < .4, h = tall ? 2.2 : 1.3, rh = .8 + Math.random() * .5;
+  g.add(mesh(own(Bevel(dx, h, lz, .06)), pick(wallMats), 0, h / 2, 0));
+  const roof = mesh(roofGeo, pick(roofMats), 0, h, 0);
+  roof.scale.set(dx * 1.15 / 1.732, rh / 1.5, lz * 1.08);
+  g.add(roof);
+  g.add(mesh(chimGeo, brick, dx * .22, h + rh * .5, lz * (Math.random() - .5) * .6));
+  for (const y of tall ? [.7, 1.6] : [.75]) for (const sx of [-1, 1]) for (const sz of [-1, 1])
+    g.add(mesh(winGeo, Math.random() < .65 ? mat.window : mat.darkWindow, sx * dx / 2, y, sz * lz / 4));
+  if (side) {
+    g.add(mesh(doorGeo, mat.wood, -side * dx / 2, .4, 0));
+    g.add(mesh(porchGeo, mat.lantern, -side * (dx / 2 + .06), .95, .35));
+  }
+  g.rotation.y = (Math.random() - .5) * .08;
+  return { g, dx };
+}
+const picketGeo = Bevel(.08, .55, .12, .02), railGeo = Bevel(.06, .07, SEG, .02), railSnowGeo = Bevel(.11, .05, SEG, .025);
+function fence() {
+  const g = new THREE.Group();
+  for (let z = -SEG / 2 + .15; z < SEG / 2; z += .35) {
+    const p = mesh(picketGeo, mat.wood, 0, .28, z); p.rotation.x = (Math.random() - .5) * .08; g.add(p);
+  }
+  for (const y of [.18, .42]) g.add(mesh(railGeo, mat.wood, .05, y, 0));
+  g.add(mesh(railSnowGeo, mat.snow, .05, .48, 0));
+  return g;
+}
+function bush() {
+  const g = new THREE.Group();
+  const b = mesh(bushGeo, bushMat, 0, .3, 0); b.scale.y = .75; g.add(b);
+  g.add(mesh(bushCapGeo, mat.snow, 0, .5, 0));
+  g.scale.setScalar(.7 + Math.random() * .6);
+  return g;
+}
+
+// ---------- world state ----------
+const INTRO_SPEED = 12; // how fast the ball comes in from the left on the title screen
+let ballZ, scroll = 0, playT = 0, gateBroken = false, FENCE_Z;
+let dent = false, objects = [], state, score, best = 0, speed, ballX, vx, wallAcc, decoAcc, trackAcc, lastGap, deadAt;
+try { best = +localStorage.getItem('snowball-best-m') || 0; } catch {}
+
+const ballBump = groundTex.clone(); ballBump.repeat.set(1, 1); ballBump.offset.set(0, 0); // own copy: ground's scrolls
+const ball = mesh(new THREE.IcosahedronGeometry(R, 5), new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: .85, bumpMap: ballBump, bumpScale: 2, emissive: 0xffffff, emissiveIntensity: 0 }));
+const pebGeo = new THREE.SphereGeometry(.07, 5, 4);
+for (let i = 0; i < 9; i++) ball.add(mesh(pebGeo, mat.stoneDark).translateOnAxis(new THREE.Vector3().randomDirection(), R * .97));
+scene.add(ball);
+let attached = [];
+
+
+function drop(o) { scene.remove(o.mesh); o.mesh.traverse(c => c.geometry?.userData.own && c.geometry.dispose()); } // free GPU buffers
+function add(obj, x, z) { obj.mesh.position.x = x; obj.mesh.position.z = z; scene.add(obj.mesh); objects.push(obj); return obj; }
+
+function spawnWall(z) {
+  const lim = BOUND - GAP_W / 2 - .3;
+  const gx = THREE.MathUtils.clamp(lastGap + (Math.random() - .5) * 8, -lim, lim);
+  lastGap = gx;
+  const grp = new THREE.Group(), eL = gx - GAP_W / 2, eR = gx + GAP_W / 2;
+  wallSegment(grp, -halfW - 2, eL); wallSegment(grp, eR, halfW + 2);
+  tower(grp, eL); tower(grp, eR);
+  add({ kind: 'wall', mesh: grp, gapL: eL + TOWER, gapR: eR - TOWER }, 0, z);
+  // town clutter between this wall and the next
+  const n = 1 + (Math.random() < .55) + (Math.random() < .25);
+  const keys = ['tree', 'tree', 'lamp', 'lamp', 'barrel'];
+  for (let i = 0; i < n; i++) {
+    const p = PROPS[keys[Math.random() * keys.length | 0]]();
+    p.kind = 'prop'; p.mesh.rotation.y = Math.random() * 6;
+    p.mesh.scale.setScalar(PROP_SCALE); p.r *= PROP_SCALE; // len stays local: crash points go through localToWorld, which applies the scale
+    add(p, (Math.random() * 2 - 1) * (BOUND - .8), z - WALL_GAP / 2 + (Math.random() - .5) * 3.5);
+  }
+}
+function spawnDeco(z, bare = false) { // one SEG-long slice of both street sides; bare = just curb, sidewalk, fence
+  for (const s of [-1, 1]) {
+    add({ kind: 'deco', mesh: mesh(curbGeo, curbMat, 0, .14, 0) }, s * (BOUND + .2), z);
+    const walk = new THREE.Mesh(walkGeo, walkMat); walk.receiveShadow = true; walk.position.y = WALK_H / 2;
+    add({ kind: 'deco', mesh: walk }, s * (BOUND + .35 + WALK / 2), z);
+    add({ kind: 'deco', mesh: fence() }, s * (BOUND + .35 + WALK + .2), z); // picket fence between sidewalk and yards
+    if (bare) continue;
+    const fx = BOUND + .35 + WALK + .5; // front row lines the sidewalk
+    if (Math.random() < .8) {
+      const h = house(s); add({ kind: 'deco', mesh: h.g }, s * (fx + h.dx / 2), z + (Math.random() - .5) * .3);
+    } else for (let i = 0; i < 3; i++) // little garden gap
+      add({ kind: 'deco', mesh: Math.random() < .5 ? PROPS.tree().mesh : bush() }, s * (fx + .5 + Math.random() * 2.5), z + (Math.random() - .5) * 3);
+    for (let x = fx + 4.5; x < halfW + 3; x += 3 + Math.random() * 2) { // back lots
+      if (Math.random() < .35) continue;
+      const r = Math.random(), m = r < .5 ? house(0).g : r < .8 ? PROPS.tree().mesh : bush();
+      add({ kind: 'deco', mesh: m }, s * x, z + (Math.random() - .5) * 2);
+    }
+  }
+}
+
+function reset() {
+  for (const o of objects) drop(o);
+  objects = []; tracks = []; for (const a of attached) ball.remove(a.mesh); attached = [];
+  score = 0; speed = 6; ballX = 0; vx = 0; wallAcc = -4; decoAcc = 0; trackAcc = 0; lastGap = 0;
+  scroll = 0; playT = 0; gateBroken = false;
+  ballZ = halfH + 3; // waiting off-screen left (incl. its shadow)
+  FENCE_Z = BALLZ - R - .3;
+  for (let z = SPAWN_Z; z < KILL_Z; z += SEG) spawnDeco(z, true); // street edges visible from the start: no 'open field'
+  buildGate(FENCE_Z);
+  ball.material.color.set(0xffffff);
+  state = 'ready';
+  setMsg('<h1>Snowball Rampage</h1>Press <b>Space</b> or tap to start<br><small>tap to nudge up · stuff you roll over sticks · don\'t hit the walls</small>');
+  scoreEl.textContent = '0 m'; scoreEl.style.visibility = 'hidden'; scoreEl.classList.remove('gone');
+}
+
+let tracks = []; // recent trail stamps (meshes), to keep banks out of the packed trail
+function mound(x, z, size, rotY) {
+  if (tracks.some(t => Math.hypot(t.position.x - x, t.position.z - z) < R * .85)) return; // would sit inside the trail
+  const m = mesh(moundGeo, mat.snow); m.castShadow = false;
+  const k = size * (.35 + Math.random() * .5) * (Math.random() < .1 ? 1.5 : 1); // occasional bigger clump
+  m.rotation.y = rotY + (Math.random() - .5) * .6;
+  m.position.y = -.03 * Math.random();
+  m.scale.setScalar(.001);
+  add({ kind: 'deco', mound: true, mesh: m, grow: { t: 0, s: new THREE.Vector3(.22 * k, .15 * k, (.3 + Math.random() * .15) * k) } }, x, z);
+}
+
+// ---------- start gate: a fence across the street that the ball bursts through ----------
+const GATE_W = 1.3; // half-width of the gate opening
+const fPicket = Bevel(.14, .9, .08, .03), fPost = Bevel(.2, 1.15, .2, .04), fCap = Bevel(.26, .08, .26, .03);
+const gateRail = Bevel(GATE_W - .1, .09, .05, .02), gateBrace = Bevel(GATE_W * 1.12, .08, .05, .02);
+let gatePieces = [];
+function buildGate(z) {
+  gatePieces = [];
+  const piece = (geo, m, x, y, dz = 0) => add({ kind: 'deco', mesh: mesh(geo, m, 0, y, 0) }, x, z + dz);
+  const ext = BOUND + .35 + WALK + .2; // gate fence spans exactly between the side fences
+  for (const s of [-1, 1]) {
+    // fence: runs up/down the screen, its pickets facing left (toward the incoming ball)
+    const x0 = s * (GATE_W + .1), x1 = s * ext, len = Math.abs(x1 - x0), cx = (x0 + x1) / 2;
+    for (const y of [.3, .7]) piece(own(Bevel(len, .08, .06, .02)), mat.wood, cx, y, -.07);
+    piece(own(Bevel(len, .05, .1, .02)), mat.snow, cx, .77, -.07);
+    for (let x = GATE_W + .35; x < ext; x += .3) piece(fPicket, mat.wood, s * x, .45);
+    for (let x = GATE_W + .1; x < ext; x += 2.4) { piece(fPost, mat.wood, s * x, .575, -.03); piece(fCap, mat.snow, s * x, 1.19, -.03); }
+    // gate leaf: separate planks, rails and a diagonal brace so it can splinter
+    for (let x = .12; x < GATE_W; x += .19) gatePieces.push(piece(fPicket, mat.wood, s * x, .45));
+    for (const y of [.25, .68]) gatePieces.push(piece(gateRail, mat.wood, s * GATE_W / 2, y, -.07));
+    const b = piece(gateBrace, mat.wood, s * GATE_W / 2, .47, -.07); b.mesh.rotation.z = s * .5; gatePieces.push(b);
+  }
+}
+function breakGate() {
+  gateBroken = true; shake = .45;
+  for (const o of gatePieces) { // planks fly forward and away from the ball, tumbling
+    const p = o.mesh.position;
+    o.vel = new THREE.Vector3((p.x - ballX) * 3 + (Math.random() - .5) * 3, 3 + Math.random() * 5, -(9 + Math.random() * 9));
+    o.spin = new THREE.Vector3().randomDirection().multiplyScalar(8 + Math.random() * 10);
+  }
+  for (let i = 0; i < 14; i++) { // kicked-up snow chunks
+    const m = mesh(moundGeo, mat.snow, 0, .4 + Math.random() * .5, 0); m.scale.setScalar(.08 + Math.random() * .1);
+    add({ kind: 'deco', mesh: m, vel: new THREE.Vector3((Math.random() - .5) * 6, 2 + Math.random() * 5, -(5 + Math.random() * 10)),
+      spin: new THREE.Vector3().randomDirection().multiplyScalar(6) }, ballX + (Math.random() - .5) * 1.5, FENCE_Z);
+  }
+}
+function updateDebris(o, dt) {
+  o.vel.y -= 22 * dt;
+  o.mesh.position.addScaledVector(o.vel, dt);
+  o.mesh.rotation.x += o.spin.x * dt; o.mesh.rotation.y += o.spin.y * dt; o.mesh.rotation.z += o.spin.z * dt;
+  if (o.mesh.position.y < .05 && o.vel.y < 0) {
+    if (o.vel.y < -3) { o.vel.set(o.vel.x * .5, -o.vel.y * .3, o.vel.z * .5); o.spin.multiplyScalar(.5); } // bounce
+    else { o.mesh.position.y = .05; delete o.vel; } // settle in the snow
+  }
+}
+
+// ---------- collision ----------
+function circleBox(x, z, r, x0, x1, z0, z1) {
+  const cx = Math.max(x0, Math.min(x, x1)), cz = Math.max(z0, Math.min(z, z1));
+  return (x - cx) ** 2 + (z - cz) ** 2 < r * r;
+}
+function hits(x, z, r) {
+  if (Math.abs(x) + r > BOUND) return true;
+  for (const o of objects) {
+    if (o.kind !== 'wall') continue;
+    const wz = o.mesh.position.z;
+    if (Math.abs(wz - z) > 2) continue;
+    if (circleBox(x, z, r, -99, o.gapL, wz - .45, wz + .45) || circleBox(x, z, r, o.gapR, 99, wz - .45, wz + .45)) return true;
+  }
+  return false;
+}
+function crashed() {
+  if (hits(ballX, BALLZ, R * .9)) return true;
+  ball.position.set(ballX, R, BALLZ); ball.updateMatrixWorld();
+  for (const a of attached) for (const t of [.5, .95]) {
+    const p = a.mesh.localToWorld(new THREE.Vector3(0, a.len * t, 0)); // along the item's own axis, wherever it has rolled to
+    if (hits(p.x, p.z, .22)) return true;
+  }
+  return false;
+}
+function stick(o) {
+  const dx = o.mesh.position.x - ballX, dz = o.mesh.position.z - BALLZ, l = Math.hypot(dx, dz) || 1;
+  o.mesh.children.filter(c => c.userData.glow).forEach(c => o.mesh.remove(c));
+  // caught where it touched: slide it in so it's embedded at the contact point, keep it standing as it was,
+  // then parent it to the ball preserving that world transform; rolling then scoops it up and around
+  o.mesh.position.set(ballX + dx / l * R * .85, 0, BALLZ + dz / l * R * .85);
+  ball.position.set(ballX, R, BALLZ); ball.updateMatrixWorld();
+  ball.attach(o.mesh);
+  attached.push({ len: o.len, mesh: o.mesh });
+}
+
+// ---------- jump feedback: 2-4 chubby tapered "pop" lines bursting from the bottom of the ball ----------
+const popGeo = new THREE.LatheGeometry( // spindle: pointed at both ends, fat in the middle; base at y=0, tip at y=1
+  Array.from({ length: 11 }, (_, i) => new THREE.Vector2(Math.max(.001, Math.sin(Math.PI * i / 10) ** .7), i / 10)), 10);
+const popMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false });
+let pops = [], flash = 0;
+function popBurst() {
+  flash = 1;
+  const n = 2 + (Math.random() * 3 | 0), c = new THREE.Vector3(ballX, R, BALLZ), down = camUp.clone().negate();
+  const rot = (Math.random() - .5) * .7, spread = .8 + Math.random() * .3; // fan around screen-down, random each time
+  for (let i = 0; i < n; i++) {
+    const a = rot + (i / (n - 1) - .5) * spread + (Math.random() - .5) * .15;
+    const dir = down.clone().multiplyScalar(Math.cos(a)).addScaledVector(screenRight, Math.sin(a)).normalize();
+    const m = new THREE.Mesh(popGeo, popMat.clone());
+    m.quaternion.setFromUnitVectors(UP, dir);
+    scene.add(m);
+    pops.push({ m, dir, c, t: 0, len: .45 + Math.random() * .2 });
+  }
+}
+function updatePops(dt) {
+  flash = Math.max(0, flash - dt * 6); // ~0.17s
+  ball.material.emissiveIntensity = .12 * flash * flash;
+  pops = pops.filter(o => {
+    const f = (o.t += dt) / .22;
+    if (f >= 1) { scene.remove(o.m); o.m.material.dispose(); return false; }
+    const e = 1 - (1 - f) ** 4; // snappy ease-out
+    o.m.position.copy(o.c).addScaledVector(o.dir, R * 1.02 + e * R * .45);
+    o.m.scale.set(.065, o.len * (1 - .65 * e), .065);
+    o.m.material.opacity = 1 - f * f;
+    return true;
+  });
+}
+
+// ---------- input ----------
+const scoreEl = document.getElementById('score'), msgEl = document.getElementById('msg');
+const setMsg = h => msgEl.innerHTML = h;
+const STAR = '<svg viewBox="0 0 24 24"><path d="M12 1.8l3.1 6.6 7.2.9-5.3 5 1.4 7.1L12 17.9l-6.4 3.5L7 14.3l-5.3-5 7.2-.9z" stroke-linejoin="round"/></svg>';
+// score digits bounce up/down in an alternating beat, tilting with the bounce; tilt and lift build over a 3-step cycle
+const scatter = n => [...String(n), 'm'].map((c, i) => {
+  const up = i % 2 ? 1 : -1, rot = up * (4 + (i % 3) * 2), y = up * (.03 + (i % 3 === 1) * .02);
+  return `<span style="display:inline-block;transform:translateY(${y}em) rotate(${rot}deg)"${c === 'm' ? ' class="u"' : ''}>${c}</span>`;
+}).join('');
+function tap() {
+  if (state === 'ready') startIntro();
+  else if (state === 'play') { vx = -JUMP; dent = true; popBurst(); }
+  else if (state === 'dead' && performance.now() - deadAt > 600) { reset(); startIntro(); }
+}
+function startIntro() { state = 'intro'; setMsg(''); scoreEl.style.visibility = 'visible'; }
+addEventListener('pointerdown', e => { e.preventDefault(); tap(); });
+addEventListener('keydown', e => { if (['Space', 'ArrowUp', 'ArrowLeft', 'KeyW', 'KeyA'].includes(e.code) && !e.repeat) { e.preventDefault(); tap(); } });
+
+// ---------- post: bloom + old-cartoon film look ----------
+var composer = new EffectComposer(renderer);
+composer.setPixelRatio(Math.min(devicePixelRatio, 2));
+composer.setSize(innerWidth, innerHeight);
+composer.addPass(new RenderPass(scene, cam));
+composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), .4, 1, .75)); // strength, radius (wide, soft falloff), threshold
+composer.addPass(new OutputPass());
+const film = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, time: { value: 0 } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.); }',
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform float time; varying vec2 vUv;
+    float rnd(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+    void main(){
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      float t = floor(time * 12.) / 12.;                       // grain/flicker update at 12fps, like old film
+      c += (rnd(vUv * 1000. + t * 37.) - .5) * .1;             // grain
+      c *= .95 + .05 * rnd(vec2(t, 1.));                       // exposure flicker
+      c = mix(c, c * vec3(1.06, .98, .86), .6);                 // warm aged-print tint
+      vec2 d = vUv - .5; c *= 1. - dot(d, d) * 1.3;             // vignette
+      gl_FragColor = vec4(c, 1.);
+    }`,
+});
+composer.addPass(film);
+
+// ---------- loop ----------
+// warm-up: render one of everything once so shaders compile now, not mid-game on first appearance
+lastGap = 0; spawnWall(SPAWN_Z * .3); for (const k in PROPS) add({ kind: 'deco', mesh: PROPS[k]().mesh }, 0, 0);
+mound(3, 0, 1, 0); composer.render();
+reset();
+let last = performance.now();
+renderer.setAnimationLoop(now => {
+  const dt = Math.min((now - last) / 1000, .05); last = now;
+
+  let fwd = 0, move = 0; // fwd: ball's speed over the ground; move: how far the world scrolls this frame
+  if (state === 'intro') { // ball rolls in from the left over a still world
+    fwd = INTRO_SPEED; ballZ -= fwd * dt;
+    if (ballZ <= BALLZ) { ballZ = BALLZ; state = 'play'; scroll = INTRO_SPEED; playT = 0; }
+  } else if (state === 'play') { // camera "catches" the ball: world takes over the motion, easing to game speed
+    scroll += (speed - scroll) * Math.min(1, dt * 1.5);
+    fwd = scroll; move = scroll * dt; playT += dt;
+  }
+
+  if (state !== 'dead') {
+    groundTex.offset.y += move / 25; // plane is 100 units / 4 repeats
+    for (const o of objects) {
+      o.mesh.position.z += move;
+      if (o.vel) updateDebris(o, dt);
+      if (o.grow && (o.grow.t += dt) > 0) { // pop the snow mounds up in, ease-out
+        const f = Math.min(o.grow.t / .08, 1); // quick pop: pushed up by the ball, not growing after it
+        o.mesh.scale.copy(o.grow.s).multiplyScalar(.4 + .6 * (1 - (1 - f) ** 3));
+        if (f === 1) delete o.grow;
+      }
+    }
+    objects = objects.filter(o => o.mesh.position.z < KILL_Z || (drop(o), false));
+    ball.rotateOnWorldAxis(AX, -fwd * dt / R);
+    if (!gateBroken && gatePieces[0]?.mesh.position.z > ballZ - R - .15) breakGate();
+
+    if ((decoAcc += move) >= SEG) { decoAcc -= SEG; spawnDeco(SPAWN_Z + decoAcc); }
+
+    // stamp by actual path length so fast sideways jumps don't leave bald gaps
+    if ((trackAcc += Math.hypot(fwd * dt, vx * dt)) >= .2) {
+      trackAcc = 0;
+      const t = mesh(trackGeo, mat.track); t.castShadow = false; t.position.y = .01;
+      add({ kind: 'deco', mesh: t }, ballX, ballZ);
+      tracks.push(t); if (tracks.length > 40) tracks.shift();
+      // the ball plows away any bank it rolls back over (inside of sharp turns)
+      for (const o of objects) if (o.mound && Math.hypot(o.mesh.position.x - ballX, o.mesh.position.z - ballZ) < R * .9) { drop(o); o.gone = true; }
+      objects = objects.filter(o => !o.gone);
+      // snow pushed up on both sides of the trail, perpendicular to the roll direction
+      const n = Math.hypot(vx, fwd), px = fwd / n, pz = vx / n, dir = Math.atan2(-vx, fwd);
+      for (const side of [-1, 1]) for (let i = 0; i < 2; i++) {
+        const out = R * (.9 + Math.random() * .3), along = (Math.random() - .5) * .3;
+        mound(ballX + side * px * out - pz * along, ballZ + side * pz * out + px * along, 1, dir);
+      }
+    }
+    if (state === 'play') {
+      vx = Math.min(vx + GRAV * dt * Math.min(1, playT / 1.2), 14); // gravity ramps in after the burst
+      ballX += vx * dt;
+      ball.rotateOnWorldAxis(AZ, -vx * dt / R);
+      if ((wallAcc += move) >= WALL_GAP) { wallAcc -= WALL_GAP; spawnWall(SPAWN_Z + wallAcc); }
+      if (dent) { // jump: a deeper dent with snow pushed out below it
+        dent = false;
+        const t = mesh(trackGeo, mat.track); t.castShadow = false; t.position.y = .012; t.scale.setScalar(1.35);
+        add({ kind: 'deco', mesh: t }, ballX, BALLZ);
+        for (let i = 0; i < 7; i++) { // half-ring on the bottom (+x) side only, where the ball pushed off
+          const a = -1.2 + i / 6 * 2.4 + (Math.random() - .5) * .2, r = R * (1.15 + Math.random() * .25);
+          mound(ballX + Math.cos(a) * r, BALLZ + Math.sin(a) * r, 1.3, -a);
+        }
+      }
+      for (const o of objects) {
+        const p = o.mesh.position;
+        if (o.kind === 'prop' && Math.hypot(p.x - ballX, p.z - BALLZ) < R + o.r) { o.kind = 'stuck'; stick(o); }
+      }
+      objects = objects.filter(o => o.kind !== 'stuck');
+      score += move; // 1 world unit = 1 meter
+      scoreEl.textContent = `${Math.floor(score)} m`;
+      speed = Math.min(6 + score / WALL_GAP * .15, 11); // same ramp as before: +.15 per wall spacing travelled
+      if (crashed()) {
+        score = Math.floor(score);
+        state = 'dead'; deadAt = now; shake = .7;
+        ball.material.color.set(0xffc9c9);
+        if (score > best) { best = score; try { localStorage.setItem('snowball-best-m', best); } catch {} }
+        scoreEl.classList.add('gone');
+        setMsg(`<div class="over"><div class="big">${scatter(score)}</div><div class="best"><div class="side"><div class="stars">${STAR}${STAR}${STAR}</div><div class="bl">Best</div></div><div class="bv"><span>${best}<span class="u">m</span></span></div></div></div><div class="again">Tap to roll again</div>`);
+      }
+    }
+  }
+
+  ball.position.set(ballX, R, ballZ);
+  updatePops(dt);
+  // screen shake: jitter in the screen plane, decaying
+  shake = Math.max(0, shake - dt * 1.6);
+  cam.position.copy(camBase)
+    .addScaledVector(screenRight, (Math.random() - .5) * shake * shake * 2)
+    .addScaledVector(camUp, (Math.random() - .5) * shake * shake * 2);
+  film.uniforms.time.value = now / 1000;
+  composer.render();
+});
+</script>
+</body>
+</html>
